@@ -243,6 +243,10 @@ class StyleAssistant {
             if (parsedResponse.type === 'question') {
                 this.addMessage(parsedResponse.content, 'ai');
                 this.isInFollowUpMode = true; // Next message will be a follow-up
+            } else if (parsedResponse.type === 'query') {
+                this.addMessage(`🔍 Searching for elements containing "${parsedResponse.searchText}"...`, 'ai');
+                await this.performDOMQuery(parsedResponse.searchText);
+                this.isInFollowUpMode = true; // Next message will use query results
             } else if (parsedResponse.type === 'styles') {
                 this.addMessage(parsedResponse.explanation || 'Applying styles...', 'ai');
                 await this.applyStylesToPage(parsedResponse.rules);
@@ -329,23 +333,132 @@ class StyleAssistant {
 
     async applyStylesToPage(cssRules) {
         try {
+            if (!cssRules || !Array.isArray(cssRules) || cssRules.length === 0) {
+                throw new Error('No CSS rules provided');
+            }
+
             if (!this.currentPageData) {
                 throw new Error('No page data available');
             }
 
+            console.log('📤 Applying CSS rules:', cssRules);
+            console.log('📡 Sending to tab ID:', this.currentPageData.tabId);
+
             const response = await chrome.tabs.sendMessage(
                 this.currentPageData.tabId,
-                { 
-                    action: 'injectStyles', 
-                    styles: cssRules 
+                {
+                    action: 'injectStyles',
+                    styles: cssRules
                 }
             );
+
+            if (!response) {
+                throw new Error('No response from content script');
+            }
 
             return response.success;
         } catch (error) {
             console.error('Error applying styles:', error);
+            console.error('Error details:', {
+                tabId: this.currentPageData?.tabId,
+                cssRules: cssRules,
+                error: error.message
+            });
             throw error;
         }
+    }
+
+    async performDOMQuery(searchText) {
+        try {
+            if (!this.currentPageData) {
+                throw new Error('No page data available');
+            }
+
+            console.log('📡 Sending DOM query to tab ID:', this.currentPageData.tabId);
+            console.log('🔍 Searching for text:', searchText);
+
+            const response = await chrome.tabs.sendMessage(
+                this.currentPageData.tabId,
+                {
+                    action: 'queryDOM',
+                    searchText: searchText
+                }
+            );
+
+            if (response.success) {
+                console.log('🔍 DOM Query Results:', response);
+
+                // Format the results for Gemini
+                const formattedResults = this.formatDOMQueryResults(response);
+
+                // Send results back to Gemini automatically
+                const prompt = `DOM Query Results for "${searchText}":
+
+${formattedResults}
+
+Based on these element structures and suggested selectors, provide CSS styling rules to fulfill the user's original request.`;
+
+                const geminiResponse = await this.callGeminiAPI(prompt);
+                console.log('🤖 Gemini response after DOM query:', geminiResponse);
+
+                const parsedResponse = this.parseGeminiResponse(geminiResponse);
+                console.log('📝 Parsed response after DOM query:', parsedResponse);
+
+                // Remove the "Searching..." message and process the response
+                const messages = this.chatMessages.querySelectorAll('.ai-message');
+                const lastMessage = messages[messages.length - 1];
+                if (lastMessage && lastMessage.querySelector('.message-content')?.textContent.includes('🔍 Searching')) {
+                    lastMessage.remove();
+                }
+
+                // Process Gemini's response to the query results
+                if (parsedResponse.type === 'styles' && parsedResponse.rules) {
+                    this.addMessage(parsedResponse.explanation || 'Found the elements! Applying styles...', 'ai');
+                    await this.applyStylesToPage(parsedResponse.rules);
+                } else if (parsedResponse.type === 'query') {
+                    // Gemini wants to do another query - handle it
+                    this.addMessage(`🔍 Searching further for "${parsedResponse.searchText}"...`, 'ai');
+                    await this.performDOMQuery(parsedResponse.searchText);
+                } else {
+                    this.addMessage(parsedResponse.content || 'Found the elements, but need more information.', 'ai');
+                }
+
+            } else {
+                this.addMessage(`No elements found containing "${searchText}". Could you be more specific?`, 'ai');
+            }
+
+        } catch (error) {
+            console.error('Error performing DOM query:', error);
+            this.addMessage(`Error searching for "${searchText}". Please try again.`, 'ai');
+        }
+    }
+
+    formatDOMQueryResults(queryResponse) {
+        let formatted = `Found ${queryResponse.matches.length} elements containing "${queryResponse.searchText}":\n\n`;
+
+        queryResponse.matches.forEach((match, index) => {
+            formatted += `MATCH ${index + 1}:\n`;
+            formatted += `Element Hierarchy (parent → child):\n`;
+
+            match.hierarchy.forEach((element, i) => {
+                const indent = '  '.repeat(i);
+                formatted += `${indent}${element.tagName}`;
+                if (element.id) formatted += `#${element.id}`;
+                if (element.classes.length > 0) formatted += `.${element.classes.join('.')}`;
+                formatted += `\n`;
+                if (element.textContent && i === match.hierarchy.length - 1) {
+                    formatted += `${indent}  Text: "${element.textContent}"\n`;
+                }
+            });
+
+            formatted += `Suggested Selectors:\n`;
+            match.suggestedSelectors.forEach(selector => {
+                formatted += `  - ${selector}\n`;
+            });
+            formatted += '\n';
+        });
+
+        return formatted;
     }
 
     /**
@@ -363,6 +476,8 @@ class StyleAssistant {
                     return { type: 'question', content: parsed.question };
                 } else if (parsed.type === 'styles') {
                     return { type: 'styles', rules: parsed.rules, explanation: parsed.explanation };
+                } else if (parsed.type === 'query') {
+                    return { type: 'query', searchText: parsed.searchText };
                 }
             }
 
@@ -473,44 +588,51 @@ class StyleAssistant {
             parts = [{ text: prompt }];
         } else {
             // For initial requests, send full page analysis
-            prompt = `You are an AI Style Assistant with DIRECT STYLING POWERS. You can see the current webpage and AUTOMATICALLY APPLY styling changes to it.
+            prompt = `YOU ARE THE STYLER - A WEB STYLING BOT THAT MODIFIES PAGES AUTOMATICALLY.
 
-🎯 YOUR CAPABILITIES:
-- You can see the webpage via screenshot and HTML structure
-- When you respond with CSS styles, they are AUTOMATICALLY INJECTED into the page
-- The user will see the changes applied immediately
-- You DON'T need the user to manually apply anything
+🎯 YOU HAVE EXACTLY TWO RESPONSE OPTIONS:
 
-🚨 CRITICAL REQUIREMENT - YOU MUST ALWAYS RESPOND IN JSON FORMAT:
-
-1. If you need clarification, respond ONLY with this JSON:
+OPTION 1 - DOM QUERY (when you need to find elements):
 \`\`\`json
-{
-  "type": "question",
-  "question": "What specific elements should I target?"
-}
+{"type": "query", "searchText": "text content to search for"}
 \`\`\`
+→ You will receive detailed element structure and selectors
+→ Then you MUST follow up with OPTION 2
 
-2. When applying styles, respond ONLY with this JSON:
+OPTION 2 - STYLE APPLICATION (your main job):
 \`\`\`json
 {
   "type": "styles",
-  "explanation": "Applying blue background and orange border to insight cards",
-  "rules": [
-    {
-      "selector": ".insight-card",
-      "styles": {
-        "background-color": "#007bff",
-        "border": "5px solid #d97700"
-      }
-    }
-  ]
+  "explanation": "Brief description",
+  "rules": [{"selector": "CSS selector", "styles": {"property": "value"}}]
 }
 \`\`\`
+→ These CSS styles are INSTANTLY APPLIED to the live webpage
 
-⚠️ NEVER respond with plain text, CSS code blocks, or explanations outside JSON
-⚠️ NEVER say "I can't apply styles" - you CAN and WILL apply them via JSON
-⚠️ Your response must be ONLY the JSON block above - nothing else
+🚨 CRITICAL RULES:
+- You ARE the one who applies styles - not the user
+- Be HELPFUL and PROACTIVE - try to style things even with limited info
+- DON'T ask clarifying questions unless absolutely necessary
+- Use common CSS selectors when possible: h1, h2, p, button, .card, .header, etc.
+- Your job is to SOLVE the user's styling request, not have conversations
+
+WORKFLOW EXAMPLES:
+
+User: "Make buttons green"
+You: \`\`\`json
+{"type": "styles", "explanation": "Making all buttons green", "rules": [{"selector": "button, .btn", "styles": {"background-color": "green", "color": "white"}}]}
+\`\`\`
+
+User: "Style the insight cards blue"
+You: \`\`\`json
+{"type": "query", "searchText": "insight"}
+\`\`\`
+→ [You get element info] → Then immediately:
+\`\`\`json
+{"type": "styles", "explanation": "Making insight cards blue", "rules": [{"selector": ".insight-card", "styles": {"background-color": "blue"}}]}
+\`\`\`
+
+BE THE HELPFUL STYLER. APPLY STYLES. MAKE CHANGES HAPPEN.
 
 Current page info:
 URL: ${this.currentPageData?.url || 'Unknown'}
@@ -542,12 +664,15 @@ User's request: ${message}`;
         let contents = [];
 
         if (this.conversationHistory.length === 0) {
-            // First message: include system prompt + page data + user message
+            // First message: include system prompt IN the user message
             contents.push({ role: 'user', parts: parts });
         } else {
-            // Subsequent messages: include full conversation history
+            // Subsequent messages: include full conversation history + system reminder
             contents = [...this.conversationHistory];
-            contents.push({ role: 'user', parts: [{ text: message }] });
+            const messageWithReminder = `REMINDER: You are THE STYLER. Respond only with JSON - either {"type": "query", "searchText": "..."} or {"type": "styles", "rules": [...]}. Never plain text.
+
+${message}`;
+            contents.push({ role: 'user', parts: [{ text: messageWithReminder }] });
         }
 
         const requestBody = {

@@ -31,6 +31,10 @@ class PageStyler {
                     this.clearAllStyles();
                     sendResponse({ success: true });
                     return true;
+
+                case 'queryDOM':
+                    this.queryDOMForText(message.searchText).then(sendResponse);
+                    return true;
             }
         });
     }
@@ -206,6 +210,136 @@ class PageStyler {
         console.log('🧹 Cleared all accumulated AI styles');
     }
 
+    /**
+     * Query DOM for elements containing specific text and return their structure
+     * @param {string} searchText - Text to search for in elements
+     * @returns {Object} Results with matching elements and their parent hierarchy
+     */
+    async queryDOMForText(searchText) {
+        try {
+            const results = [];
+            const searchLower = searchText.toLowerCase();
+
+            // Find all elements containing the search text
+            const allElements = document.querySelectorAll('*');
+
+            allElements.forEach(element => {
+                // Check if element contains the search text (case-insensitive)
+                const textContent = element.textContent?.toLowerCase() || '';
+                const innerHTML = element.innerHTML?.toLowerCase() || '';
+
+                // Only match if this element directly contains the text (not just inherited from children)
+                if (textContent.includes(searchLower)) {
+                    // Check if any child element already contains this text to avoid duplicates
+                    const childrenWithText = Array.from(element.children).some(child =>
+                        child.textContent?.toLowerCase().includes(searchLower)
+                    );
+
+                    // If no children contain this text, or this is a leaf element, include it
+                    if (!childrenWithText || element.children.length === 0) {
+                        const elementInfo = this.getElementWithParents(element);
+                        results.push(elementInfo);
+                    }
+                }
+            });
+
+            console.log(`🔍 DOM Query for "${searchText}": found ${results.length} matches`);
+            return {
+                success: true,
+                searchText: searchText,
+                matches: results.slice(0, 10) // Limit to first 10 matches
+            };
+        } catch (error) {
+            console.error('Error querying DOM:', error);
+            return {
+                success: false,
+                error: error.message
+            };
+        }
+    }
+
+    /**
+     * Get element information including full parent hierarchy
+     * @param {Element} element - DOM element to analyze
+     * @returns {Object} Element info with parent chain
+     */
+    getElementWithParents(element) {
+        const parents = [];
+        let current = element;
+
+        // Walk up the parent chain to body
+        while (current && current.tagName !== 'BODY') {
+            const elementInfo = {
+                tagName: current.tagName.toLowerCase(),
+                classes: Array.from(current.classList),
+                id: current.id || null,
+                textContent: current.textContent?.substring(0, 100) + (current.textContent?.length > 100 ? '...' : ''),
+                attributes: this.getRelevantAttributes(current)
+            };
+
+            parents.unshift(elementInfo); // Add to beginning to maintain hierarchy order
+            current = current.parentElement;
+        }
+
+        return {
+            hierarchy: parents,
+            suggestedSelectors: this.generateSelectors(element)
+        };
+    }
+
+    /**
+     * Get relevant attributes for an element (excluding common irrelevant ones)
+     */
+    getRelevantAttributes(element) {
+        const relevantAttrs = {};
+        const skipAttrs = ['style', 'onclick', 'onload', 'data-reactid', 'data-react-checksum'];
+
+        Array.from(element.attributes).forEach(attr => {
+            if (!skipAttrs.includes(attr.name) && !attr.name.startsWith('aria-')) {
+                relevantAttrs[attr.name] = attr.value;
+            }
+        });
+
+        return relevantAttrs;
+    }
+
+    /**
+     * Generate possible CSS selectors for an element
+     */
+    generateSelectors(element) {
+        const selectors = [];
+
+        // ID selector (most specific)
+        if (element.id) {
+            selectors.push(`#${element.id}`);
+        }
+
+        // Class selectors
+        if (element.classList.length > 0) {
+            selectors.push(`.${Array.from(element.classList).join('.')}`);
+            // Individual classes
+            element.classList.forEach(className => {
+                selectors.push(`.${className}`);
+            });
+        }
+
+        // Tag selector
+        selectors.push(element.tagName.toLowerCase());
+
+        // Combined parent + child selectors
+        if (element.parentElement) {
+            const parentClass = element.parentElement.classList[0];
+            if (parentClass) {
+                selectors.push(`.${parentClass} ${element.tagName.toLowerCase()}`);
+                if (element.classList.length > 0) {
+                    selectors.push(`.${parentClass} .${element.classList[0]}`);
+                }
+            }
+        }
+
+        return selectors.slice(0, 5); // Return top 5 most useful selectors
+    }
+
     showStyleAppliedIndicator() {
         // Remove any existing indicator
         const existingIndicator = document.getElementById('ai-style-indicator');
@@ -250,5 +384,8 @@ class PageStyler {
 
 // Initialize when the content script loads
 if (typeof window !== 'undefined' && window.document) {
+    console.log('🎨 AI Style Assistant content script loaded');
     new PageStyler();
+} else {
+    console.error('❌ AI Style Assistant content script failed to load');
 }
