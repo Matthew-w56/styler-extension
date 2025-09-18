@@ -11,6 +11,7 @@ const CONTENT_CONFIG = {
 class PageStyler {
     constructor() {
         this.injectedStyleId = CONTENT_CONFIG.INJECTED_STYLE_ID;
+        this.accumulatedStyles = []; // Store all applied styles
         this.setupMessageListener();
     }
 
@@ -27,7 +28,7 @@ class PageStyler {
                     return true;
 
                 case 'clearStyles':
-                    this.clearInjectedStyles();
+                    this.clearAllStyles();
                     sendResponse({ success: true });
                     return true;
             }
@@ -64,8 +65,20 @@ class PageStyler {
         
         // Remove script tags and hidden elements
         body.querySelectorAll('script, noscript, style').forEach(el => el.remove());
+
+        // Remove elements with display:none (inline styles)
         body.querySelectorAll('[style*="display: none"], [style*="display:none"]').forEach(el => el.remove());
+
+        // Remove elements hidden via CSS classes or attributes
         body.querySelectorAll('.hidden, [hidden]').forEach(el => el.remove());
+
+        // Remove elements with computed display:none
+        body.querySelectorAll('*').forEach(el => {
+            const computedStyle = window.getComputedStyle(el);
+            if (computedStyle.display === 'none' || computedStyle.visibility === 'hidden') {
+                el.remove();
+            }
+        });
 
         // Simplify by removing most attributes except classes and ids
         this.simplifyElement(body);
@@ -97,7 +110,11 @@ class PageStyler {
 
     limitDepth(element, currentDepth, maxDepth) {
         if (currentDepth >= maxDepth) {
-            element.innerHTML = '<!-- Content truncated for brevity -->';
+            // Remove children instead of corrupting innerHTML
+            while (element.firstChild) {
+                element.removeChild(element.firstChild);
+            }
+            element.appendChild(document.createComment('Content truncated for brevity'));
             return;
         }
 
@@ -137,21 +154,25 @@ class PageStyler {
     }
 
     /**
-     * Injects AI-generated CSS rules into the page
+     * Injects AI-generated CSS rules into the page, accumulating with previous styles
      * @param {Array} cssRules - Array of CSS rule objects with selector and styles
      */
     injectStyles(cssRules) {
-        // Remove existing injected styles
+        // Add new rules to accumulated styles
+        this.accumulatedStyles.push(...cssRules);
+
+        // Remove existing style element
         this.clearInjectedStyles();
 
-        // Create new style element
+        // Create new style element with ALL accumulated styles
         const styleElement = document.createElement('style');
         styleElement.id = this.injectedStyleId;
         styleElement.setAttribute('data-source', 'ai-style-assistant');
-        
-        let cssContent = '/* AI Style Assistant Injected Styles */\n';
-        
-        cssRules.forEach(rule => {
+
+        let cssContent = '/* AI Style Assistant Accumulated Styles */\n';
+
+        // Apply all accumulated styles
+        this.accumulatedStyles.forEach(rule => {
             cssContent += `${rule.selector} {\n`;
             Object.entries(rule.styles).forEach(([property, value]) => {
                 cssContent += `  ${property}: ${value} !important;\n`;
@@ -162,6 +183,10 @@ class PageStyler {
         styleElement.textContent = cssContent;
         document.head.appendChild(styleElement);
 
+        // Debug: Log what we just injected
+        console.log('🎨 AI Style Assistant injected CSS:', cssContent);
+        console.log('📚 Total accumulated styles:', this.accumulatedStyles.length, 'rules');
+
         // Add visual indicator that styles were applied
         this.showStyleAppliedIndicator();
     }
@@ -171,6 +196,14 @@ class PageStyler {
         if (existingStyle) {
             existingStyle.remove();
         }
+    }
+
+    clearAllStyles() {
+        // Clear the DOM element
+        this.clearInjectedStyles();
+        // Clear the accumulated styles array
+        this.accumulatedStyles = [];
+        console.log('🧹 Cleared all accumulated AI styles');
     }
 
     showStyleAppliedIndicator() {

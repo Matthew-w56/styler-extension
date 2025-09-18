@@ -1,7 +1,7 @@
 // Configuration - Easy to modify for fine-tuning
 const CONFIG = {
     // API Settings
-    GEMINI_MODEL: 'gemini-pro-vision',
+    GEMINI_MODEL: 'gemini-1.5-flash',
     API_TIMEOUT: 30000, // 30 seconds
     MAX_RETRIES: 2,
     
@@ -29,11 +29,11 @@ const CONFIG = {
 class StyleAssistant {
     constructor() {
         this.apiKey = null;
-        this.chatMessages = [];
+        this.conversationHistory = []; // Track conversation for API
         this.isLoading = false;
         this.currentPageData = null;
         this.isInFollowUpMode = false;
-        
+
         this.initializeElements();
         this.bindEvents();
         this.checkApiKey();
@@ -228,12 +228,15 @@ class StyleAssistant {
             }
 
             const response = await this.callGeminiAPI(message);
+            console.log('🤖 Raw Gemini response:', response);
+
             const parsedResponse = this.parseGeminiResponse(response);
+            console.log('📝 Parsed response:', parsedResponse);
 
             // Remove the "Analyzing page..." message
             const messages = this.chatMessages.querySelectorAll('.ai-message');
             const lastMessage = messages[messages.length - 1];
-            if (lastMessage && lastMessage.textContent.includes('🔍 Analyzing page...')) {
+            if (lastMessage && lastMessage.querySelector('.message-content')?.textContent.includes('🔍 Analyzing page...')) {
                 lastMessage.remove();
             }
 
@@ -274,15 +277,21 @@ class StyleAssistant {
 
     addMessage(content, type) {
         const messageDiv = document.createElement('div');
-        messageDiv.className = `${type}-message message`;
-        
+        messageDiv.className = `${type}-message`;
+
         const contentDiv = document.createElement('div');
         contentDiv.className = 'message-content';
         contentDiv.textContent = content;
-        
+
         messageDiv.appendChild(contentDiv);
         this.chatMessages.appendChild(messageDiv);
-        
+
+        // Add to conversation history for API context
+        this.conversationHistory.push({
+            role: type === 'user' ? 'user' : 'model',
+            parts: [{ text: content }]
+        });
+
         // Scroll to bottom
         this.chatMessages.scrollTop = this.chatMessages.scrollHeight;
     }
@@ -362,13 +371,26 @@ class StyleAssistant {
                 return { type: 'question', content: response };
             }
 
-            // Look for CSS-like content
-            if (response.includes('{') && response.includes('}') && (response.includes('selector') || response.includes('css'))) {
+            // Look for CSS code blocks (```css)
+            const cssCodeBlockMatch = response.match(/```css\s*([\s\S]*?)\s*```/);
+            if (cssCodeBlockMatch) {
+                try {
+                    const rules = this.extractCSSFromText(cssCodeBlockMatch[1]);
+                    if (rules.length > 0) {
+                        return { type: 'styles', rules: rules, explanation: 'Applying CSS from code block' };
+                    }
+                } catch (e) {
+                    console.warn('Failed to parse CSS code block:', e);
+                }
+            }
+
+            // Look for CSS-like content in general text
+            if (response.includes('{') && response.includes('}')) {
                 try {
                     // Try to extract CSS rules from a more informal response
                     const rules = this.extractCSSFromText(response);
                     if (rules.length > 0) {
-                        return { type: 'styles', rules: rules, explanation: response };
+                        return { type: 'styles', rules: rules, explanation: 'Applying extracted CSS rules' };
                     }
                 } catch (e) {
                     // Fallback to treating as regular message
@@ -384,34 +406,53 @@ class StyleAssistant {
     }
 
     extractCSSFromText(text) {
-        // Simple CSS rule extraction - this could be enhanced
         const rules = [];
-        const ruleMatches = text.match(/([^{]+)\s*{([^}]+)}/g);
-        
+
+        // Enhanced regex to match CSS rules with better handling
+        const ruleMatches = text.match(/([^{}\r\n]+)\s*{([^}]+)}/g);
+
         if (ruleMatches) {
             ruleMatches.forEach(match => {
-                const [, selector, stylesText] = match.match(/([^{]+)\s*{([^}]+)}/);
-                if (selector && stylesText) {
-                    const styles = {};
-                    const styleDeclarations = stylesText.split(';');
-                    
-                    styleDeclarations.forEach(decl => {
-                        const [property, value] = decl.split(':').map(s => s.trim());
-                        if (property && value) {
-                            styles[property] = value;
-                        }
-                    });
-                    
-                    if (Object.keys(styles).length > 0) {
-                        rules.push({
-                            selector: selector.trim(),
-                            styles: styles
-                        });
+                const ruleMatch = match.match(/([^{}\r\n]+)\s*{([^}]+)}/);
+                if (!ruleMatch) return;
+
+                const [, selector, stylesText] = ruleMatch;
+                if (!selector || !stylesText) return;
+
+                // Clean up selector (remove comments, extra whitespace)
+                const cleanSelector = selector.replace(/\/\*.*?\*\//g, '').trim();
+                if (!cleanSelector) return;
+
+                const styles = {};
+                // Split by semicolon and process each declaration
+                const styleDeclarations = stylesText.split(';');
+
+                styleDeclarations.forEach(decl => {
+                    // Remove CSS comments from declaration
+                    const cleanDecl = decl.replace(/\/\*.*?\*\//g, '').trim();
+                    if (!cleanDecl) return;
+
+                    const colonIndex = cleanDecl.indexOf(':');
+                    if (colonIndex === -1) return;
+
+                    const property = cleanDecl.substring(0, colonIndex).trim();
+                    const value = cleanDecl.substring(colonIndex + 1).trim();
+
+                    if (property && value) {
+                        styles[property] = value;
                     }
+                });
+
+                if (Object.keys(styles).length > 0) {
+                    rules.push({
+                        selector: cleanSelector,
+                        styles: styles
+                    });
                 }
             });
         }
-        
+
+        console.log('📤 Extracted CSS rules:', rules);
         return rules;
     }
 
@@ -421,7 +462,7 @@ class StyleAssistant {
      * @returns {string} Raw response from Gemini API
      */
     async callGeminiAPI(message) {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${CONFIG.GEMINI_MODEL}:generateContent?key=${this.apiKey}`;
+        const url = `https://generativelanguage.googleapis.com/v1/models/${CONFIG.GEMINI_MODEL}:generateContent?key=${this.apiKey}`;
         
         let prompt;
         let parts = [];
@@ -432,36 +473,44 @@ class StyleAssistant {
             parts = [{ text: prompt }];
         } else {
             // For initial requests, send full page analysis
-            prompt = `You are an AI Style Assistant. You can see the current webpage and make styling changes.
+            prompt = `You are an AI Style Assistant with DIRECT STYLING POWERS. You can see the current webpage and AUTOMATICALLY APPLY styling changes to it.
 
-IMPORTANT INSTRUCTIONS:
-1. If you need clarification about what the user wants, respond with a JSON structure like:
-   \`\`\`json
-   {
-     "type": "question",
-     "question": "Your question here"
-   }
-   \`\`\`
+🎯 YOUR CAPABILITIES:
+- You can see the webpage via screenshot and HTML structure
+- When you respond with CSS styles, they are AUTOMATICALLY INJECTED into the page
+- The user will see the changes applied immediately
+- You DON'T need the user to manually apply anything
 
-2. If you're ready to make style changes, respond with a JSON structure like:
-   \`\`\`json
-   {
-     "type": "styles",
-     "explanation": "Brief explanation of changes",
-     "rules": [
-       {
-         "selector": ".example-class",
-         "styles": {
-           "color": "#333",
-           "font-size": "16px"
-         }
-       }
-     ]
-   }
-   \`\`\`
+🚨 CRITICAL REQUIREMENT - YOU MUST ALWAYS RESPOND IN JSON FORMAT:
 
-3. Use specific, unique CSS selectors to target elements precisely
-4. Always provide the JSON response format above
+1. If you need clarification, respond ONLY with this JSON:
+\`\`\`json
+{
+  "type": "question",
+  "question": "What specific elements should I target?"
+}
+\`\`\`
+
+2. When applying styles, respond ONLY with this JSON:
+\`\`\`json
+{
+  "type": "styles",
+  "explanation": "Applying blue background and orange border to insight cards",
+  "rules": [
+    {
+      "selector": ".insight-card",
+      "styles": {
+        "background-color": "#007bff",
+        "border": "5px solid #d97700"
+      }
+    }
+  ]
+}
+\`\`\`
+
+⚠️ NEVER respond with plain text, CSS code blocks, or explanations outside JSON
+⚠️ NEVER say "I can't apply styles" - you CAN and WILL apply them via JSON
+⚠️ Your response must be ONLY the JSON block above - nothing else
 
 Current page info:
 URL: ${this.currentPageData?.url || 'Unknown'}
@@ -474,7 +523,9 @@ User's request: ${message}`;
                 {
                     inlineData: {
                         mimeType: "image/png",
-                        data: this.currentPageData?.screenshot?.split(',')[1] || ''
+                        data: this.currentPageData?.screenshot?.includes(',')
+                            ? this.currentPageData.screenshot.split(',')[1]
+                            : (this.currentPageData?.screenshot || '')
                     }
                 }
             ];
@@ -487,8 +538,20 @@ User's request: ${message}`;
             }
         }
 
+        // Always include conversation history for context
+        let contents = [];
+
+        if (this.conversationHistory.length === 0) {
+            // First message: include system prompt + page data + user message
+            contents.push({ role: 'user', parts: parts });
+        } else {
+            // Subsequent messages: include full conversation history
+            contents = [...this.conversationHistory];
+            contents.push({ role: 'user', parts: [{ text: message }] });
+        }
+
         const requestBody = {
-            contents: [{ parts: parts }],
+            contents: contents,
             generationConfig: {
                 temperature: CONFIG.TEMPERATURE,
                 topK: CONFIG.TOP_K,
@@ -496,6 +559,9 @@ User's request: ${message}`;
                 maxOutputTokens: CONFIG.MAX_OUTPUT_TOKENS,
             }
         };
+
+        console.log('📤 Sending to Gemini - Conversation history:', this.conversationHistory);
+        console.log('📤 Full request contents:', contents);
 
         const response = await fetch(url, {
             method: 'POST',
@@ -510,12 +576,19 @@ User's request: ${message}`;
                 throw new Error('Invalid API key');
             } else if (response.status === 403) {
                 throw new Error('API key does not have permission to use Gemini');
+            } else if (response.status === 429) {
+                throw new Error('Rate limit exceeded. Please wait a moment and try again.');
             }
             throw new Error(`API request failed: ${response.status}`);
         }
 
-        const data = await response.json();
-        
+        let data;
+        try {
+            data = await response.json();
+        } catch (error) {
+            throw new Error('Invalid JSON response from API');
+        }
+
         if (data.candidates && data.candidates[0] && data.candidates[0].content) {
             return data.candidates[0].content.parts[0].text;
         } else {
